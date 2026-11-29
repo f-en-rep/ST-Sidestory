@@ -1,5 +1,5 @@
 /** SillyTavern adapter. Chat creation is an explicit user action. */
-export function createSTHost({context = () => globalThis.SillyTavern.getContext(), world = {}, state = {}, services = {}, personasApi = {}, fetcher = globalThis.fetch} = {}) {
+export function createSTHost({context = () => globalThis.SillyTavern.getContext(), world = {}, state = {}, services = {}, personasApi = {}, openaiApi = {}, sseApi = {}, fetcher = globalThis.fetch} = {}) {
     let running = null;
     const cleanups = [];
     const get = () => context();
@@ -139,7 +139,7 @@ export function createSTHost({context = () => globalThis.SillyTavern.getContext(
     function historyProbes(turns){
         const out=[];
         for(const m of turns.slice(-3)){
-            const lines=String(m.content).split('\n').map(x=>x.trim()).filter(x=>x.length>=12&&!/[<>\[\]{}|]/.test(x)).sort((a,b)=>b.length-a.length);
+            const lines=String(m.content).replace(/^[^:\n]{1,60}:\s*/,'').split('\n').map(x=>x.trim()).filter(x=>x.length>=12&&!/[<>\[\]{}|]/.test(x)).sort((a,b)=>b.length-a.length);
             if(lines[0])out.push(lines[0].slice(0,40));
         }
         return out;
@@ -153,10 +153,53 @@ export function createSTHost({context = () => globalThis.SillyTavern.getContext(
         chat.splice(at,0,...turns.map(m=>({role:m.role,content:m.content})));
         pending.meta={...pending.meta,historyRestored:turns.length};
     }
+    // Memory/summary extensions register their text with ST (setExtensionPrompt); ST adds it to every prompt it builds.
+    const EXTENSION_LABELS=[[/^long_memory_main$/,'코끼리를 생각하지마 · 장기기억'],[/^long_memory_anchor$/,'코끼리를 생각하지마 · 앵커'],[/^long_memory_recall$/,'코끼리를 생각하지마 · 회상'],[/^memoria_ledger$/,'Memoria · 장부'],[/^memoria_archive$/,'Memoria · 고정 장부'],[/^1_memory$/,'내장 요약 (Summarize)'],[/^qvink_memory/,'Qvink Memory'],[/^2_floating_prompt$/,'작가 노트'],[/^DEPTH_PROMPT/,'캐릭터 깊이 프롬프트'],[/^3_vectors/,'벡터 검색'],[/^customDepthWI/,'월드인포 (깊이)']];
+    function extensionPrompts(){
+        const raw=get().extensionPrompts||{};
+        return Object.entries(raw).filter(([,p])=>typeof p?.value==='string'&&p.value.trim()).map(([key,p])=>({key,label:(EXTENSION_LABELS.find(([re])=>re.test(key))||[])[1]||key,text:p.value,memory:/^(long_memory|memoria|1_memory|qvink_memory)/.test(key)}));
+    }
+    /** A few distinctive lines of a text, used to tell whether it reached the final prompt (macros and markup make exact matching unreliable). */
+    function probesOf(text){return String(text).split('\n').map(x=>x.trim()).filter(x=>x.length>=12&&!/[<>{}\[\]|]/.test(x)).sort((a,b)=>b.length-a.length).slice(0,3).map(x=>x.slice(0,40));}
+    function reported(text,full){const probes=probesOf(text);return probes.length?probes.some(p=>full.includes(p)):full.includes(String(text).trim().slice(0,40));}
+    /** Checks what reached the final prompt, and adds the extension texts the user asked to force in when ST left them out. */
+    function auditPrompt(chat){
+        const full=()=>chat.map(textOf).join('\n'),c=get(),force=new Set(pending.forceExtensions||[]);
+        const report=[];
+        for(const p of extensionPrompts()){
+            let included=reported(p.text,full()),forced=false;
+            if(!included&&force.has(p.key)){
+                let at=-1;for(let i=chat.length-1;i>=0;i--)if(textOf(chat[i]).includes(pending.marker)){at=i;break;}
+                if(at>=0&&typeof chat[at].content==='string'){const text=typeof c.substituteParams==='function'?c.substituteParams(p.text):p.text;chat[at]={...chat[at],content:`<memory source="${p.label.replace(/"/g,'')}">\n${text.trim()}\n</memory>\n\n`+chat[at].content};included=forced=true;}
+            }
+            report.push({key:p.key,label:p.label,memory:p.memory,length:p.text.length,included,forced});
+        }
+        pending.extensionReport=report;
+        coverDroppedParts(chat);
+        const turns=pending.historyTurns;
+        if(Array.isArray(turns)&&pending.historyReport){const text=full(),bare=t=>String(t.content).replace(/^[^:\n]{1,60}:\s*/,''),checked=turns.filter(t=>probesOf(bare(t)).length);if(checked.length)pending.historyReport={...pending.historyReport,checked:checked.length,found:checked.filter(t=>reported(bare(t),text)).length};}
+    }
+    /** Earlier Side Story parts ride in the chat history; ST drops the oldest when the context is full. Those get their summary in the request instead. */
+    function coverDroppedParts(chat){
+        const plan=pending.history,parts=(plan?.append||[]).filter(m=>m.role==='assistant');
+        if(!parts.length||!pending.historyReport)return;
+        const text=chat.map(textOf).join('\n'),dropped=[];
+        parts.forEach((m,i)=>{const probes=probesOf(m.content);if(!(probes.length?probes.every(x=>text.includes(x)):text.includes(String(m.content).trim().slice(0,40))))dropped.push(i);});
+        pending.historyReport={...pending.historyReport,parts:{total:parts.length,full:parts.length-dropped.length,summarized:dropped.length}};
+        if(!dropped.length)return;
+        let at=-1;for(let i=chat.length-1;i>=0;i--)if(textOf(chat[i]).includes(pending.marker)){at=i;break;}
+        if(at<0||typeof chat[at].content!=='string')return;
+        const recaps=plan.recaps||[],lines=[],digest=plan.digest,upTo=digest?.text?Number(digest.upTo)||0:0;let room=Number(plan.recapBudget)||3000,skipped=0;const costs=plan.recapTokens||[];
+        // Newest first, so the parts nearest the request keep their summary if room runs out.
+        for(const i of [...dropped].reverse()){if(i<upTo)continue;let t=String(recaps[i]||'').trim().replace(/\s*\n\s*/g,' ')||'(no summary)';if(t.length>700)t=t.slice(0,700)+'…';const cost=Number(costs[i])||Math.ceil(t.length/2);if(cost>room){skipped++;continue;}room-=cost;lines.unshift(`${i+1}. ${t}`);}
+        if(skipped)lines.unshift(`(${skipped} earlier part${skipped>1?'s':''} omitted)`);
+        if(upTo&&dropped.some(i=>i<upTo))lines.unshift(`Parts 1–${upTo}, story so far: ${String(digest.text).trim()}`);
+        chat[at]={...chat[at],content:`OOC: Side Story so far — earlier parts that did not fit in the chat history, summarized:\n${lines.join('\n')}\n\n`+chat[at].content};
+    }
     function shapePrompt(data) {
         if(!pending||data?.dryRun||!Array.isArray(data?.chat))return;
         for(let i=data.chat.length-1;i>=0;i--)if(pending.auxInserted?.has(data.chat[i]))data.chat.splice(i,1);
-        try{shapeTurn(data);for(const row of pending.auxiliaryTurns||[]){const copy={...row};data.chat.push(copy);pending.auxInserted.add(copy);}}finally{if(Array.isArray(data.chat)){restoreHistory(data.chat);pending.finalPrompt=structuredClone(data.chat);}}
+        try{shapeTurn(data);for(const row of pending.auxiliaryTurns||[]){const copy={...row};data.chat.push(copy);pending.auxInserted.add(copy);}}finally{if(Array.isArray(data.chat)){restoreHistory(data.chat);try{auditPrompt(data.chat);}catch(e){console.warn('[Side Story] prompt check failed',e);}pending.finalPrompt=structuredClone(data.chat);}}
     }
     function shapeTurn(data) {
         const chat=data.chat,marker=pending.marker;
@@ -322,10 +365,41 @@ export function createSTHost({context = () => globalThis.SillyTavern.getContext(
         await c.saveChat();
         return list.length;
     }
+    /* ---------- streaming: ST builds the request exactly as it would (preset, sampling, post-processing); we send it with stream on */
+    // Seconds of silence, after a reply has started, that count as a dropped stream (overridable for testing).
+    const streamIdleSeconds=()=>Number(globalThis.sideStoryStreamIdleSeconds)>0?Number(globalThis.sideStoryStreamIdleSeconds):60;
+    function streamingSupported(){const c=get();return String(c.mainApi||'')==='openai'&&typeof openaiApi.createGenerationParameters==='function'&&typeof openaiApi.getStreamingReply==='function'&&typeof openaiApi.getChatCompletionModel==='function'&&!!openaiApi.oai_settings&&typeof sseApi.getEventSourceStream==='function';}
+    /** Sends chat messages with the current chat-completion settings as a stream. On a break the error carries partialText. */
+    async function streamChat(messages,signal,onText,maxTokens){
+        const c=get(),settings=Number(maxTokens)>0?{...openaiApi.oai_settings,openai_max_tokens:Number(maxTokens)}:openaiApi.oai_settings;
+        const {generate_data}=await openaiApi.createGenerationParameters(settings,openaiApi.getChatCompletionModel(settings),'quiet',messages);
+        generate_data.stream=true;
+        if(c.eventTypes?.CHAT_COMPLETION_SETTINGS_READY)await c.eventSource?.emit?.(c.eventTypes.CHAT_COMPLETION_SETTINGS_READY,generate_data);
+        let text='';
+        try{
+            const response=await fetcher('/api/backends/chat-completions/generate',{method:'POST',headers:c.getRequestHeaders(),body:JSON.stringify(generate_data),signal});
+            if(!response.ok){let detail='';try{detail=(await response.text()).slice(0,300);}catch{}throw new Error(`스트리밍 요청 실패: ${response.status}${detail?' · '+detail:''}`);}
+            const events=sseApi.getEventSourceStream();response.body.pipeThrough(events);const reader=events.readable.getReader(),state={reasoning:'',images:[],signature:'',toolSignatures:{}};
+            // ST's server does not close its stream when the API connection drops, so a silence after the reply has started counts as a break.
+            let started=false,finished=false,stalled=false;
+            const read=()=>{if(!started)return reader.read();const timer=setTimeout(()=>{stalled=true;reader.cancel().catch(()=>{});},streamIdleSeconds()*1000);return reader.read().finally(()=>clearTimeout(timer));};
+            for(;;){
+                const {done,value}=await read();if(done)break;started=true;
+                const raw=value?.data;if(raw==='[DONE]'){finished=true;break;}if(!raw)continue;
+                const parsed=JSON.parse(raw);
+                if(parsed?.error)throw new Error(String(parsed.error.message||parsed.error.type||parsed.error));
+                if(parsed?.choices?.[0]?.finish_reason||parsed?.candidates?.[0]?.finishReason||parsed?.type==='message_stop'||parsed?.delta?.stop_reason||parsed?.type==='message-end')finished=true;
+                const piece=openaiApi.getStreamingReply(parsed,state);if(piece){text+=piece;onText?.(text);}
+            }
+            if(stalled)throw new Error(`응답이 ${streamIdleSeconds()}초 동안 멈췄어요`);
+            if(!finished)throw new Error('응답이 끝 표시 없이 끊겼어요');
+            return text;
+        }catch(e){const err=e instanceof Error?e:new Error(String(e));if(err.name!=='AbortError'&&!/중단|abort/i.test(err.message))err.message=(text?'스트리밍이 중간에 끊겼어요: ':'')+err.message;err.partialText=text;throw err;}
+    }
     async function generate(payload, signal) {
         check(signal);
-        if(running)throw new Error('이전 API 요청이 종료될 때까지 잠시 기다려 주세요.');
-        const c=get();
+        const c=get(),viaProfile=(payload.connectionId||'st-current')!=='st-current'||(payload.stream===true&&!payload.useSillyTavernContext&&streamingSupported());
+        if(running&&!viaProfile)throw new Error('이전 API 요청이 종료될 때까지 잠시 기다려 주세요.');
         if((typeof state.isGenerating==='function' && state.isGenerating()) || (typeof c.isGenerating==='function'?c.isGenerating():c.isGenerating) || c.isSendPress)throw new Error('본편 생성이 끝난 뒤 다시 시도해 주세요.');
         const id=payload.connectionId||'st-current',service=connectionService();
         let send;
@@ -346,13 +420,13 @@ export function createSTHost({context = () => globalThis.SillyTavern.getContext(
                     const meta={api:String(c.mainApi||''),source:String(cc.chat_completion_source||''),model:String(c.getChatCompletionModel?.()||''),squash:cc.squash_system_messages===true,postProcessing:String(cc.custom_prompt_post_processing||''),prefillChars:String(cc.assistant_prefill||'').length,presetMaxTokens:Number(cc.openai_max_tokens)||null,requestedMaxTokens:payload.parameters?.maxTokens??null,promptReadyEvent:!!readyEvent};
                     const marker=payload.marker||'<SIDESTORY>',at=quietPrompt.indexOf(marker);
                     if(payload.auxiliaryTurns?.length&&(!shaping||(c.mainApi&&c.mainApi!=='openai')))throw Error('보조 대화는 프롬프트 편집 이벤트를 지원하는 채팅 완성 API에서 사용할 수 있어요.');
-                    pending={auxiliaryTurns:payload.auxiliaryTurns||[],auxInserted:new WeakSet(),marker,turn:at>=0?quietPrompt.slice(at):'',history:payload.history||null,meta};
+                    pending={forceExtensions:payload.forceExtensions||[],auxiliaryTurns:payload.auxiliaryTurns||[],auxInserted:new WeakSet(),marker,turn:at>=0?quietPrompt.slice(at):'',history:payload.history||null,meta};
                     // Run after other extensions' PROMPT_READY handlers so the request stays the final user turn.
                     if(shaping){if(typeof events.makeLast==='function')events.makeLast(readyEvent,ready);else events.on(readyEvent,ready);}
                     try{return await withPreset(payload.presetName||'',quietRun);}
                     finally{
                         if(shaping)events.removeListener?.(readyEvent,ready);
-                        payload.onPromptReady?.({messages:pending.finalPrompt||null,history:pending.historyReport||null,meta:pending.meta});
+                        payload.onPromptReady?.({messages:pending.finalPrompt||null,history:pending.historyReport||null,meta:pending.meta,extensions:pending.extensionReport||null});
                         pending=null;
                     }
                 };
@@ -371,17 +445,24 @@ export function createSTHost({context = () => globalThis.SillyTavern.getContext(
                     const ctx=Number(live?.openai_max_context),own=Number(live?.openai_max_tokens)||0,extra=String(get().mainApi||'')==='openai'&&Number.isFinite(ctx)&&ctx>0?Math.max(0,requested-own):0;
                     if(pending)pending.meta={...pending.meta,contextSize:Number.isFinite(ctx)?ctx:null,contextWidened:extra};
                     if(extra)live.openai_max_context=ctx+extra;
-                    try{return await c.generateQuietPrompt({quietPrompt,quietToLoud:false,responseLength:payload.parameters?.maxTokens,removeReasoning:true,...(quietName?{quietName}:{})});}
-                    finally{if(extra&&live.openai_max_context===ctx+extra)live.openai_max_context=ctx;if(payload.selectedLoreOnly)events.removeListener(event,filter);}
+                    // Streaming: once ST has the final request, send that same request as a stream and stop ST's own copy before it leaves.
+                    const afterType=c.eventTypes?.GENERATE_AFTER_DATA,stopST=state.stopGeneration||c.stopGeneration;let streamed=null;
+                    const streaming=payload.stream===true&&streamingSupported()&&afterType&&typeof stopST==='function'&&typeof events?.on==='function';
+                    const afterData=async(data,dryRun)=>{if(dryRun||streamed||!Array.isArray(data?.prompt))return;streamed={text:'',error:null};try{streamed.text=await streamChat(data.prompt,signal,payload.onStream);}catch(e){streamed.error=e;}finally{try{stopST();}catch{}}};
+                    if(streaming)events.on(afterType,afterData);
+                    if(pending)pending.meta={...pending.meta,streaming};
+                    try{const out=await c.generateQuietPrompt({quietPrompt,quietToLoud:false,responseLength:payload.parameters?.maxTokens,removeReasoning:true,...(quietName?{quietName}:{})});if(streamed){if(streamed.error)throw streamed.error;return streamed.text;}return out;}
+                    catch(e){if(streamed){if(streamed.error)throw streamed.error;return streamed.text;}throw e;}
+                    finally{if(streaming)events.removeListener?.(afterType,afterData);if(extra&&live.openai_max_context===ctx+extra)live.openai_max_context=ctx;if(payload.selectedLoreOnly)events.removeListener(event,filter);}
                 };
             } else {
-                if(typeof c.generateRaw!=='function')throw new Error('generateRaw를 지원하는 실리태번 버전이 필요해요.');
-                send=()=>c.generateRaw({prompt:structuredClone(payload.messages),responseLength:payload.parameters?.maxTokens,trimNames:false});
+                if(!(payload.stream===true&&streamingSupported())&&typeof c.generateRaw!=='function')throw new Error('generateRaw를 지원하는 실리태번 버전이 필요해요.');
+                send=payload.stream===true&&streamingSupported()?async()=>{const eventData={chat:structuredClone(payload.messages),dryRun:false};if(c.eventTypes?.CHAT_COMPLETION_PROMPT_READY)await c.eventSource?.emit?.(c.eventTypes.CHAT_COMPLETION_PROMPT_READY,eventData);return streamChat(eventData.chat,signal,payload.onStream,payload.parameters?.maxTokens);}
+                    :()=>c.generateRaw({prompt:structuredClone(payload.messages),responseLength:payload.parameters?.maxTokens,trimNames:false});
             }
         }
         const job=Promise.resolve().then(()=>{check(signal);return send();});
-        running=job;
-        job.then(()=>{if(running===job)running=null;},()=>{if(running===job)running=null;});
+        if(!viaProfile){running=job;job.then(()=>{if(running===job)running=null;},()=>{if(running===job)running=null;});}
         let handler;
         try {
             const cancelled=new Promise((_,reject)=>{handler=()=>reject(abortError());signal?.addEventListener('abort',handler,{once:true});if(signal?.aborted)handler();});
@@ -390,7 +471,7 @@ export function createSTHost({context = () => globalThis.SillyTavern.getContext(
         } finally {signal?.removeEventListener('abort',handler);}
     }
     return {
-        request,generate,presetNames,currentPresetName,currentAnchor,resolveAnchor,createChatFromRecord,appendToCurrentChat,createCharacterFromProfile,createPersonaFromProfile,currentChatId,currentChat,linked,currentPersona,tokenCounter,connections,
+        request,generate,streamingSupported,extensionPrompts,presetNames,currentPresetName,currentAnchor,resolveAnchor,createChatFromRecord,appendToCurrentChat,createCharacterFromProfile,createPersonaFromProfile,currentChatId,currentChat,linked,currentPersona,tokenCounter,connections,
         storage:{async get(){return {sideStory:get().extensionSettings?.st_sidestory||{}};},async patch(value){const c=get();if(!c.extensionSettings||typeof c.saveSettingsDebounced!=='function')throw new Error('실리태번 설정 저장 API를 찾지 못했어요.');c.extensionSettings.st_sidestory=structuredClone(value.sideStory);c.saveSettingsDebounced();}},
         setTimeout:globalThis.setTimeout.bind(globalThis),clearTimeout:globalThis.clearTimeout.bind(globalThis),
         onCleanup(fn){cleanups.push(fn);},cleanup(){for(const fn of cleanups.splice(0))fn();}
